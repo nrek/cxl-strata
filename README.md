@@ -465,6 +465,10 @@ cd ../mcp && pip install -e .
 
 Keep changes focused. STRATA should capture less, but capture better.
 
+## AI Disclosures
+
+Development responsibility and AI-assisted execution are documented in [AI_DISCLOSURES.md](AI_DISCLOSURES.md).
+
 ## License
 
 STRATA is released under the [MIT License](LICENSE).

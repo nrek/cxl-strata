@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +26,52 @@ def _snippet(text: str, max_len: int = 400) -> str:
     if len(t) <= max_len:
         return t
     return t[: max_len - 3] + "..."
+
+
+_DEBRIEF_SECTIONS = (
+    r"work performed|implementation|outcome|result|root cause",
+    r"files (?:and behavior )?changed|modified files|changed files",
+    r"decisions(?: and rationale)?|decision log",
+    r"commands/tests|tests|verification|validation|runbook",
+    r"unresolved risks?|remaining work|next steps?",
+)
+
+
+def _memory_excerpt(body: str, kind: str = "", max_len: int = 1000) -> str:
+    """Prefer durable Job Debrief outcomes over the original user prompt."""
+    if kind.lower() != "handoff":
+        return _snippet(body, max_len)
+    matches = list(re.finditer(r"(?m)^#{2,6}\s+(.+?)\s*$", body))
+    sections: list[tuple[str, str]] = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        heading = re.sub(r"[*_`]", "", match.group(1)).strip()
+        sections.append((heading, body[match.end():end]))
+    parts: list[str] = []
+    for pattern in _DEBRIEF_SECTIONS:
+        selected = next(
+            ((heading, content) for heading, content in sections if re.fullmatch(pattern, heading, re.IGNORECASE)),
+            None,
+        )
+        if selected is None:
+            continue
+        heading, content = selected
+        lines = []
+        for raw in content.splitlines():
+            line = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", raw.strip())
+            if line and not line.startswith("#") and not line.startswith("```"):
+                lines.append(line)
+            if len(lines) == 4:
+                break
+        if lines:
+            parts.append(f"{heading}: {' '.join(lines)}")
+    return _snippet(" | ".join(parts) if parts else body, max_len)
+
+
+def _finish_excerpt(item: dict[str, Any]) -> dict[str, Any]:
+    preview = str(item.pop("body_preview", "") or "")
+    item["excerpt"] = _memory_excerpt(preview, str(item.get("kind") or ""))
+    return item
 
 
 def _sync_status(row: dict[str, Any]) -> str:
@@ -170,7 +217,7 @@ def _handoff_documents_since(
         """
         SELECT path, kind, project, title, updated_at, created_at, published_at,
                plan_status,
-               substr(body, 1, 800) AS excerpt
+               substr(body, 1, 32768) AS body_preview
         FROM documents
         WHERE kind = 'handoff'
           AND project = ?
@@ -180,7 +227,7 @@ def _handoff_documents_since(
         """,
         (project, since_iso, since_iso, limit),
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [_finish_excerpt(dict(r)) for r in rows]
 
 
 def handoffs_recent_available(
@@ -280,7 +327,7 @@ def knowledge_recent(
     rows = conn.execute(
         f"""
         SELECT path, kind, project, title, updated_at, plan_status,
-               substr(body, 1, 800) AS excerpt
+               substr(body, 1, 32768) AS body_preview
         FROM documents
         WHERE {where}
         ORDER BY updated_at DESC
@@ -288,7 +335,7 @@ def knowledge_recent(
         """,
         params,
     ).fetchall()
-    items = [dict(r) for r in rows]
+    items = [_finish_excerpt(dict(r)) for r in rows]
     if project and kind is None and available_handoffs:
         handoffs = handoffs_recent_available(conn, project, hours=hours, limit=limit)
         sections = sections_recent_available(conn, project, hours=hours, limit=limit)
@@ -332,7 +379,7 @@ def list_recent_local_documents(
                origin, remote_id, shared_at, synced_at, sync_ignored_at,
                sync_ignore_reason, author_name, storage, sync_locked,
                body_hash, last_pushed_body_hash,
-               substr(body, 1, 180) AS excerpt
+               substr(body, 1, 32768) AS body_preview
         FROM documents
         WHERE {" AND ".join(clauses)}
         ORDER BY COALESCE(published_at, created_at, updated_at, synced_at, shared_at) DESC
@@ -343,7 +390,7 @@ def list_recent_local_documents(
 
     items: list[dict[str, Any]] = []
     for row in rows:
-        item = _with_sync_status(row)
+        item = _finish_excerpt(_with_sync_status(row))
         storage = item.get("storage") or "file"
         rel = item["path"]
         fp = WORKSPACE_ROOT / rel.replace("\\", "/")
@@ -412,7 +459,7 @@ def list_shared_from_team_documents(
         SELECT path, kind, project, title, created_at, updated_at, published_at,
                origin, remote_id, shared_at, synced_at, author_name, storage,
                body_hash, last_pushed_body_hash,
-               substr(body, 1, 180) AS excerpt
+               substr(body, 1, 32768) AS body_preview
         FROM documents
         WHERE {" AND ".join(clauses)}
         ORDER BY COALESCE(published_at, created_at, synced_at, updated_at, shared_at) DESC
@@ -423,7 +470,7 @@ def list_shared_from_team_documents(
 
     items: list[dict[str, Any]] = []
     for row in rows:
-        item = dict(row)
+        item = _finish_excerpt(dict(row))
         if is_authored_by_local_actor(item, actor):
             continue
         activity_at = max(

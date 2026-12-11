@@ -158,6 +158,28 @@ def test_recent_local_documents_kinds_and_project_filters(workspace: Path) -> No
     assert all(item["project"] == "test-proj" for item in scoped)
 
 
+def test_recent_handoff_excerpt_prefers_completed_work_over_prompt(workspace: Path) -> None:
+    handoff = workspace / ".md" / "handoff" / "test-proj" / "2026-07-01T12-00-00Z.md"
+    handoff.write_text(
+        "## i0\n\n"
+        "### Original prompt and constraints\n\nPlease fix Memory.\n\n"
+        "### Work performed\n\n- Indexed Job Debriefs and plans.\n\n"
+        "### Modified files\n\n- `queries.py`\n\n"
+        "### Commands/tests\n\n- `pytest` — passed.\n",
+        encoding="utf-8",
+    )
+    indexer.index_all(prune=False)
+    with db.connect() as conn:
+        db.init_db(conn)
+        items = queries.list_recent_local_documents(
+            conn, hours=24 * 365, limit=50, project="test-proj", kinds=["handoff"]
+        )
+    item = next(row for row in items if row["path"].endswith("2026-07-01T12-00-00Z.md"))
+    assert "Work performed: Indexed Job Debriefs and plans." in item["excerpt"]
+    assert "Modified files: `queries.py`" in item["excerpt"]
+    assert "Please fix Memory" not in item["excerpt"]
+
+
 def test_indexes_cursor_claude_and_codex_instruction_files(tmp_path: Path) -> None:
     (tmp_path / ".cursor" / "rules").mkdir(parents=True)
     (tmp_path / ".cursor" / "rules" / "strata-memory.mdc").write_text(
